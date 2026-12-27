@@ -641,6 +641,18 @@ class FloatingDictationWidget(QWidget):
         # Solo en la copia instalada (tiene VERSION.txt); en desarrollo no molesta.
         if not (app_dir() / "VERSION.txt").is_file():
             return
+        # Tras una actualización queda el instalador descargado en temporal:
+        # el proceso nuevo lo borra al arrancar (el anterior ya terminó).
+        try:
+            for old in pathlib.Path(tempfile.gettempdir()).glob(
+                "ElEscribano-actualizacion-*.exe"
+            ):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
         threading.Thread(target=self._update_check_worker, daemon=True).start()
 
     def _update_check_worker(self) -> None:
