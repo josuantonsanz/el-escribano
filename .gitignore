@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+models/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.part
+packaging/ElEscribano.png

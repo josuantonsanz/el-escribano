@@ -1,0 +1,14 @@
+[project]
+name = "cohere-transcribe"
+version = "0.2.0"
+description = "Dictado en tiempo real con Cohere Transcribe 2.0 nano (micro -> ventana activa)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "transformers>=5.4",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "numpy>=2.0",
+    "keyboard>=0.13.5",
+    "PySide6-Essentials>=6.8",
+]
