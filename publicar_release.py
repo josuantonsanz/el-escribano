@@ -77,12 +77,6 @@ def main() -> int:
             "Hay cambios sin commitear; commitealos antes de publicar:\n" + status
         )
 
-    existing = run(["gh", "release", "view", tag, "--repo", REPO], capture=True, check=False)
-    if existing.returncode == 0:
-        raise SystemExit(
-            f"La release {tag} ya existe en {REPO}. Sube la version en pyproject.toml y vuelve a construir."
-        )
-
     digest = sha256_file(exe)
     checksums = ROOT / "build" / CHECKSUMS_NAME
     checksums.parent.mkdir(parents=True, exist_ok=True)
@@ -99,16 +93,36 @@ def main() -> int:
         "SHA-256 y se actualiza solo.\n\n"
         f"SHA-256 de {EXE_NAME}:\n`{digest}`\n"
     )
-    run(
-        [
-            "gh", "release", "create", tag,
-            str(exe), str(checksums),
-            "--repo", REPO,
-            "--title", f"El escribano {tag}",
-            "--notes", notes,
-            "--latest",
-        ]
-    )
+
+    # Se crea como borrador y solo se publica cuando el instalador (1 GB) ya
+    # esta subido: si la subida se corta, se puede repetir este script y
+    # continua con el mismo borrador.
+    existing = run(["gh", "release", "view", tag, "--repo", REPO], capture=True, check=False)
+    if existing.returncode == 0:
+        state = run(
+            ["gh", "release", "view", tag, "--repo", REPO, "--json", "isDraft"],
+            capture=True,
+        ).stdout
+        if '"isDraft":true' not in state.replace(" ", ""):
+            raise SystemExit(
+                f"La release {tag} ya existe en {REPO}. Sube la version en "
+                "pyproject.toml y vuelve a construir."
+            )
+        print(f"Reanudando el borrador de la release {tag}...")
+    else:
+        run(
+            [
+                "gh", "release", "create", tag,
+                "--repo", REPO,
+                "--target", "main",
+                "--title", f"El escribano {tag}",
+                "--notes", notes,
+                "--draft",
+            ]
+        )
+
+    run(["gh", "release", "upload", tag, str(exe), str(checksums), "--repo", REPO, "--clobber"])
+    run(["gh", "release", "edit", tag, "--repo", REPO, "--draft=false", "--latest"])
     print(f"\nRelease publicada: https://github.com/{REPO}/releases/tag/{tag}")
     return 0
 
