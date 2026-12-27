@@ -521,6 +521,22 @@ class FloatingDictationWidget(QWidget):
             "color: #f4f4f5; font-size: 12px; font-weight: 600; background: transparent;"
         )
         top.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.info_button = QPushButton("i")
+        self.info_button.setFixedSize(19, 19)
+        self.info_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.info_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.info_button.setToolTip("Información: todo se procesa en este ordenador")
+        self.info_button.setStyleSheet(
+            "QPushButton { background: transparent; color: #a1a1aa;"
+            " border: 1.5px solid #a1a1aa; border-radius: 9px;"
+            " font-family: Georgia, 'Times New Roman', serif; font-size: 12px;"
+            " font-weight: 700; padding: 0; }"
+            "QPushButton:hover { color: #ffffff; border-color: #ffffff;"
+            " background: rgba(255,255,255,0.12); }"
+        )
+        self.info_button.clicked.connect(self.show_info)
+        top.addWidget(self.info_button, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addStretch(1)
 
         self.update_button = QPushButton("Actualizar")
@@ -608,6 +624,16 @@ class FloatingDictationWidget(QWidget):
 
     def _save_position(self) -> None:
         self._settings.setValue("pos", self.pos())
+
+    def show_info(self) -> None:
+        QMessageBox.information(
+            self,
+            APP_NAME,
+            "Todo el procesamiento se hace en este ordenador con el modelo "
+            "Cohere Transcribe 2 Nano.\n\n"
+            "No se manda nada a ningún sitio: ni el audio ni el texto salen "
+            "de tu equipo, y el dictado funciona sin conexión.",
+        )
 
     # -- actualizaciones ---------------------------------------------------- #
     def start_update_check(self) -> None:

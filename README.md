@@ -35,6 +35,9 @@ Aparece un widget compacto **siempre encima de las demás ventanas**:
 - botón grande de **pausa / reanudar** (icono de pausa mientras graba, icono de
   play cuando está en pausa);
 - **verde** mientras graba, **rojo** en pausa, **ámbar** mientras carga el modelo;
+- icono **(i)** junto al título: al pulsarlo explica que todo el procesamiento
+  se hace en este ordenador con Cohere Transcribe 2 Nano y que no se envía nada
+  a ningún sitio;
 - clic derecho: menú con las mismas acciones que los atajos.
 
 Los atajos globales funcionan aunque el widget no tenga el foco. Al arrancar, pon
