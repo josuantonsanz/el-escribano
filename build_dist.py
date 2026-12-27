@@ -240,6 +240,25 @@ print("SMOKE_OK", sys.version.split()[0], torch.__version__, transformers.__vers
     env = clean_env()
     run([str(python_exe), "-c", script], cwd=app_dir, env=env)
 
+    # Prueba el script tal cual lo arranca Dictar.exe (con el _pth aislado del
+    # Python embebido y desde otra carpeta): asi se detecta si falla algun
+    # import local como dictado.py.
+    env_check = clean_env()
+    env_check["QT_QPA_PLATFORM"] = "offscreen"
+    result = subprocess.run(
+        [str(python_exe), str(app_dir / "dictado_qt.py"), "--check"],
+        cwd=pathlib.Path(os.environ.get("TEMP", ".")),
+        env=env_check,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or "QT_CHECK_OK" not in result.stdout:
+        raise SystemExit(
+            "dictado_qt.py fallo al arrancarlo como script:\n"
+            + result.stdout + "\n" + result.stderr
+        )
+    print(" ", result.stdout.strip())
+
 
 def compile_launcher() -> pathlib.Path:
     print("Compilando el lanzador sin consola (Dictar.exe)...")

@@ -39,7 +39,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dictado import (
+# El Python embebido usa un _pth aislado que no añade la carpeta del script a
+# sys.path: sin esto, al lanzar dictado_qt.py desde otra carpeta (como hace
+# Dictar.exe) falla el import de dictado.py.
+APP_DIR = pathlib.Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from dictado import (  # noqa: E402
     SR,
     AudioBuffer,
     StreamTyper,
@@ -56,7 +63,7 @@ UPDATE_REPO = "josuantonsanz/el-escribano"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_INSTALLER_NAME = "Instalar-El-Escribano.exe"
 UPDATE_CHECKSUMS_NAME = "SHA256SUMS.txt"
-FALLBACK_VERSION = "0.2.0"
+FALLBACK_VERSION = "0.2.1"
 
 COLOR_LOADING = "#f59e0b"
 COLOR_LISTENING = "#22c55e"
@@ -73,7 +80,7 @@ BACKGROUNDS = {
 
 
 def app_dir() -> pathlib.Path:
-    return pathlib.Path(__file__).resolve().parent
+    return APP_DIR
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -96,6 +103,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--device", default=None)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--log", default=None)
+    ap.add_argument("--check", action="store_true", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
 
@@ -987,6 +995,14 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(True)
 
     widget = FloatingDictationWidget(args)
+    if args.check:
+        widget.set_state("listening")
+        widget.show()
+        app.processEvents()
+        widget.close()
+        app.processEvents()
+        print(f"QT_CHECK_OK {local_version()}")
+        return 0
     widget.show()
     widget.controller.start()
     widget.start_update_check()
