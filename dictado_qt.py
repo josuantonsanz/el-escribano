@@ -3,7 +3,8 @@
 
 Sustituye a la ventana de terminal: muestra un widget compacto siempre encima,
 se puede arrastrar, minimizar y cerrar. El botón grande pausa/reanuda y el
-widget se pone verde mientras graba y rojo cuando está en pausa.
+widget se pone verde mientras graba (con unos puntos que van cambiando mientras
+procesa una frase), rojo cuando está en pausa y ámbar mientras carga el modelo.
 
 Atajos globales (funcionan aunque el widget no tenga el foco):
     F7  cerrar la frase ya
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -25,10 +27,34 @@ import tempfile
 import threading
 import urllib.request
 
-from PySide6.QtCore import QPoint, QRectF, QSettings, Qt, Signal, QObject
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+import numpy as np
+
+from PySide6.QtCore import (
+    QPoint,
+    QPointF,
+    QRectF,
+    QSettings,
+    Qt,
+    QTimer,
+    Signal,
+    QObject,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -63,7 +89,20 @@ UPDATE_REPO = "josuantonsanz/el-escribano"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_INSTALLER_NAME = "Instalar-El-Escribano.exe"
 UPDATE_CHECKSUMS_NAME = "SHA256SUMS.txt"
-FALLBACK_VERSION = "0.2.1"
+FALLBACK_VERSION = "0.3.0"
+
+# Tiempo de silencio (s) antes de cerrar la frase. El valor por defecto es el
+# de siempre (12 s); las otras opciones se eligen desde el botón de ajustes.
+DEFAULT_PAUSE = 12.0
+PAUSE_OPTIONS = (
+    (4.0, "Rápido", "Rápido: cierra la frase en cuanto pasan 4 s de silencio."),
+    (8.0, "Ágil", "Ágil: cierra la frase tras 8 s de silencio."),
+    (12.0, "Normal", "Normal (por defecto): cierra la frase tras 12 s de silencio."),
+    (20.0, "Lento", "Lento: espera 20 s de silencio antes de cerrar, por si haces pausas largas."),
+)
+
+# Marca de "sin cambio pendiente" para el selector de micrófono.
+_UNSET = object()
 
 COLOR_LOADING = "#f59e0b"
 COLOR_LISTENING = "#22c55e"
@@ -94,7 +133,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--language", default="es", help="código de idioma, o 'auto'")
     ap.add_argument("--mode", choices=["verbatim", "clean"], default="verbatim")
     ap.add_argument("--window", type=float, default=25.0)
-    ap.add_argument("--pause", type=float, default=12.0)
+    ap.add_argument("--pause", type=float, default=DEFAULT_PAUSE)
     ap.add_argument("--min-step", type=float, default=0.4)
     ap.add_argument("--min-audio", type=float, default=0.8)
     ap.add_argument("--corregir", action="store_true")
@@ -105,6 +144,157 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--log", default=None)
     ap.add_argument("--check", action="store_true", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
+
+
+def _resample_to_sr(block: np.ndarray, rate: int) -> np.ndarray:
+    """Pasa un bloque mono de `rate` Hz a los 16 kHz que usa el modelo."""
+    block = np.asarray(block, dtype=np.float32)
+    if block.size == 0 or rate == SR:
+        return block
+    ratio = float(rate) / SR
+    if ratio > 1.0:
+        # Filtro antialias sencillo (media móvil) antes de interpolar.
+        width = max(2, int(round(ratio)))
+        kernel = np.ones(width, dtype=np.float32) / float(width)
+        block = np.convolve(block, kernel, mode="same").astype(np.float32)
+    out_len = max(1, int(round(block.size / ratio)))
+    src = np.arange(out_len, dtype=np.float64) * ratio
+    positions = np.arange(block.size, dtype=np.float64)
+    return np.interp(src, positions, block).astype(np.float32)
+
+
+def _clean_device_name(name: object) -> str:
+    text = str(name or "")
+    # WDM-KS añade la ruta del driver: "(@System32\...;...;(CMF Buds Pro 2))"
+    text = re.sub(r"\(\s*@[^)]*?;\s*\(([^()]+)\)\s*\)", r"(\1)", text)
+    text = re.sub(r"\(\s*@[^)]*\)", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def list_input_devices() -> list[dict]:
+    """Micrófonos de entrada disponibles, sin duplicados entre APIs de Windows."""
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return []
+
+    # DirectSound y MME dan nombres completos y el sistema ya remuestrea a
+    # 16 kHz; WASAPI solo admite su frecuencia nativa (lo resampleamos nosotros).
+    priority = {"directsound": 0, "mme": 1, "wasapi": 2, "wdm-ks": 3}
+
+    def host_name(device: dict) -> str:
+        try:
+            return str(hostapis[int(device["hostapi"])].get("name") or "")
+        except Exception:
+            return ""
+
+    def rank(host: str) -> int:
+        low = host.casefold()
+        for key, value in priority.items():
+            if key in low:
+                return value
+        return 9
+
+    entries = []
+    for index, device in enumerate(devices):
+        try:
+            if int(device.get("max_input_channels", 0)) <= 0:
+                continue
+        except Exception:
+            continue
+        name = _clean_device_name(device.get("name"))
+        if not name:
+            continue
+        low = name.casefold()
+        # WDM-KS expone también altavoces/auriculares y mezclas virtuales como
+        # "entradas"; para el selector solo queremos micrófonos de verdad.
+        looks_input = any(part in low for part in ("mic", "micro", "entrada", "input"))
+        looks_output = any(
+            part in low
+            for part in ("altavoz", "speaker", "headphone", "auricular", "output", "salida")
+        )
+        if looks_output and not looks_input:
+            continue
+        if any(
+            part in low
+            for part in (
+                "asignador de sonido",
+                "sound mapper",
+                "controlador primario",
+                "mezcla estéreo",
+                "stereo mix",
+                "what u hear",
+                "loopback",
+            )
+        ):
+            continue
+        host = host_name(device)
+        # WDM-KS falla al abrir con sounddevice en muchos equipos; no lo ofrecemos.
+        if "wdm-ks" in host.casefold():
+            continue
+        check = getattr(sd, "check_input_settings", None)
+        if check is not None:
+            rates = [int(SR)]
+            try:
+                native = int(round(float(device.get("default_samplerate", SR))))
+                if native > 0 and native not in rates:
+                    rates.append(native)
+            except Exception:
+                pass
+            supported = False
+            for rate in rates:
+                try:
+                    check(
+                        device=index,
+                        samplerate=rate,
+                        channels=1,
+                        dtype="float32",
+                    )
+                    supported = True
+                    break
+                except Exception:
+                    pass
+            if not supported:
+                continue
+        entries.append(
+            {
+                "index": index,
+                "name": name,
+                "hostapi": host,
+                "rank": rank(host),
+            }
+        )
+
+    # Si el mismo micrófono aparece en varias APIs, nos quedamos con la mejor
+    # (WASAPI > DirectSound > MME > WDM-KS).
+    best: dict[str, dict] = {}
+    for entry in entries:
+        key = entry["name"].casefold()
+        if key not in best or entry["rank"] < best[key]["rank"]:
+            best[key] = entry
+    kept = sorted(best.values(), key=lambda e: (e["rank"], e["name"].casefold()))
+
+    # MME recorta los nombres; si es la versión corta de otro, lo omitimos.
+    result = []
+    for entry in kept:
+        low = entry["name"].casefold()
+        if "mme" in entry["hostapi"].casefold() and len(low) >= 12 and any(
+            other is not entry
+            and "mme" not in other["hostapi"].casefold()
+            and len(other["name"]) > len(entry["name"])
+            and other["name"].casefold().startswith(low)
+            for other in kept
+        ):
+            continue
+        result.append(entry)
+
+    return [
+        {"index": int(e["index"]), "name": e["name"], "hostapi": e["hostapi"]}
+        for e in result
+    ]
 
 
 class UpdateCancelled(Exception):
@@ -230,6 +420,9 @@ class DictationController(QObject):
     state_changed = Signal(str)
     error_occurred = Signal(str)
     hotkey = Signal(str)
+    level_changed = Signal(float)
+    device_failed = Signal(str)
+    processing_changed = Signal(bool)
 
     def __init__(self, args: argparse.Namespace):
         super().__init__()
@@ -238,6 +431,9 @@ class DictationController(QObject):
         self.force_close = threading.Event()
         self._paused = False
         self._paused_lock = threading.Lock()
+        self._pause_lock = threading.Lock()
+        self._device_lock = threading.Lock()
+        self._pending_device = _UNSET
         self._stream = None
         self._thread: threading.Thread | None = None
         self._keyboard = None
@@ -251,6 +447,33 @@ class DictationController(QObject):
         with self._paused_lock:
             self._paused = not self._paused
             return self._paused
+
+    def get_pause(self) -> float:
+        with self._pause_lock:
+            return float(self.args.pause)
+
+    def set_pause(self, seconds: float) -> None:
+        with self._pause_lock:
+            self.args.pause = float(seconds)
+
+    def get_device(self):
+        return self.args.device
+
+    def request_device(self, device) -> None:
+        """Pide cambiar de micrófono; el hilo de dictado abre el nuevo stream."""
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            # Todavía no ha arrancado: se usará al abrir el micrófono.
+            self.args.device = device
+            return
+        with self._device_lock:
+            self._pending_device = device
+
+    def _take_pending_device(self):
+        with self._device_lock:
+            device = self._pending_device
+            self._pending_device = _UNSET
+        return device
 
     def close_sentence(self) -> None:
         self.force_close.set()
@@ -329,22 +552,91 @@ class DictationController(QObject):
             else:
                 typer = StreamTyper(key_delay=args.key_delay, log=log)
 
-            def on_audio(indata, frames, time_info, status):  # noqa: ARG001
-                buffer.write(indata[:, 0])
+            def make_stream(device, rate):
+                def on_audio(indata, frames, time_info, status):  # noqa: ARG001
+                    try:
+                        block = indata[:, 0]
+                        if rate != SR:
+                            block = _resample_to_sr(block, rate)
+                        buffer.write(block)
+                        rms = float((block * block).mean()) ** 0.5
+                        peak = float(abs(block).max()) if block.size else 0.0
+                        self.level_changed.emit(
+                            min(1.0, max(rms * 10.0, peak * 1.6))
+                        )
+                    except Exception:
+                        pass
 
-            stream_args = {
-                "samplerate": SR,
-                "channels": 1,
-                "dtype": "float32",
-                "blocksize": int(0.05 * SR),
-                "callback": on_audio,
-            }
-            if args.device is not None:
-                stream_args["device"] = args.device
-            stream = sd.InputStream(**stream_args)
+                stream_args = {
+                    "samplerate": rate,
+                    "channels": 1,
+                    "dtype": "float32",
+                    "blocksize": max(1, int(round(0.05 * rate))),
+                    "callback": on_audio,
+                }
+                if device is not None:
+                    stream_args["device"] = device
+                new_stream = sd.InputStream(**stream_args)
+                new_stream.start()
+                return new_stream
+
+            def open_stream(device):
+                try:
+                    return make_stream(device, int(SR))
+                except Exception:
+                    # WASAPI y algunos micrófonos solo aceptan su frecuencia nativa.
+                    info = (
+                        sd.query_devices(device, "input")
+                        if device is not None
+                        else sd.query_devices(kind="input")
+                    )
+                    native = int(round(float(info.get("default_samplerate", SR))))
+                    if native <= 0 or native == SR:
+                        raise
+                    return make_stream(device, native)
+
+            pending = self._take_pending_device()
+            initial_device = args.device if pending is _UNSET else pending
+            try:
+                stream = open_stream(initial_device)
+            except Exception as exc:
+                if initial_device is None:
+                    raise
+                stream = open_stream(None)
+                initial_device = None
+                args.device = None
+                self.device_failed.emit(
+                    "No se pudo abrir el micrófono elegido "
+                    f"({type(exc).__name__}: {exc}). "
+                    "Se usa el micrófono predeterminado."
+                )
+            args.device = initial_device
             self._stream = stream
-            stream.start()
             self.state_changed.emit("paused" if self.is_paused() else "listening")
+
+            def before_iteration() -> bool:
+                nonlocal stream
+                pending_device = self._take_pending_device()
+                if pending_device is not _UNSET:
+                    try:
+                        new_stream = open_stream(pending_device)
+                    except Exception as exc:
+                        self.device_failed.emit(
+                            "No se pudo abrir el micrófono: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    else:
+                        old_stream = stream
+                        stream = new_stream
+                        self._stream = stream
+                        args.device = pending_device
+                        if old_stream is not None:
+                            try:
+                                old_stream.stop()
+                                old_stream.close()
+                            except Exception:
+                                pass
+                return self.is_paused()
 
             dictation_loop(
                 buffer,
@@ -352,12 +644,13 @@ class DictationController(QObject):
                 typer,
                 self.stop_event,
                 window=args.window,
-                pause=args.pause,
+                pause=self.get_pause,
                 min_step=args.min_step,
                 min_audio=args.min_audio,
-                paused=self.is_paused,
+                paused=before_iteration,
                 force_close=self.force_close,
                 verbose=False,
+                on_processing=self.processing_changed.emit,
             )
         except Exception as exc:  # se muestra en el widget y en un dialogo
             self.error_occurred.emit(f"{type(exc).__name__}: {exc}")
@@ -455,6 +748,399 @@ class RoundIconButton(QPushButton):
             p.drawPath(path)
 
 
+class GearButton(QPushButton):
+    """Botón de ajustes con una rueda dentada dibujada."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(24, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFlat(True)
+        self.setToolTip("Ajustes")
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.underMouse() or self.isDown():
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 32 if self.isDown() else 24))
+            p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 6, 6)
+        color = (
+            QColor("#ffffff")
+            if (self.underMouse() or self.isDown())
+            else QColor("#a1a1aa")
+        )
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        teeth_pen = QPen(color, 2.2)
+        teeth_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(teeth_pen)
+        for index in range(8):
+            angle = index * math.pi / 4.0
+            dx, dy = math.cos(angle), math.sin(angle)
+            p.drawLine(
+                QPointF(cx + dx * 5.0, cy + dy * 5.0),
+                QPointF(cx + dx * 7.2, cy + dy * 7.2),
+            )
+        p.setPen(QPen(color, 1.7))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), 4.3, 4.3)
+        p.drawEllipse(QPointF(cx, cy), 1.5, 1.5)
+
+
+class LevelBar(QWidget):
+    """Barra del nivel de sonido que entra por el micrófono."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._level = 0.0
+        self._target = 0.0
+        self.setFixedHeight(12)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_level(self, level: float) -> None:
+        try:
+            target = max(0.0, min(1.0, float(level)))
+        except (TypeError, ValueError):
+            target = 0.0
+        self._target = target
+        if target > self._level:
+            self._level = target
+        if self._level > 0.005 and not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def reset(self) -> None:
+        self._timer.stop()
+        self._level = 0.0
+        self._target = 0.0
+        self.update()
+
+    def _tick(self) -> None:
+        self._target *= 0.88
+        self._level = max(self._target, self._level * 0.80)
+        if self._level < 0.01 and self._target < 0.01:
+            self._level = 0.0
+            self._target = 0.0
+            self._timer.stop()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0, 0, self.width(), self.height())
+        radius = rect.height() / 2.0
+        track = QPainterPath()
+        track.addRoundedRect(rect, radius, radius)
+        p.fillPath(track, QColor("#27272a"))
+        if self._level <= 0.005:
+            return
+        fill_width = max(2.0, rect.width() * self._level)
+        clip = QPainterPath()
+        clip_radius = min(radius, fill_width / 2.0)
+        clip.addRoundedRect(
+            QRectF(0, 0, fill_width, rect.height()), clip_radius, clip_radius
+        )
+        p.setClipPath(clip)
+        gradient = QLinearGradient(0, 0, rect.width(), 0)
+        gradient.setColorAt(0.0, QColor("#22c55e"))
+        gradient.setColorAt(0.65, QColor("#84cc16"))
+        gradient.setColorAt(0.82, QColor("#f59e0b"))
+        gradient.setColorAt(0.97, QColor("#ef4444"))
+        p.fillRect(rect, gradient)
+
+
+class MicComboBox(QComboBox):
+    """Desplegable de micrófonos con texto recortado y flecha dibujada."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMaxVisibleItems(10)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(28)
+        self.setStyleSheet(
+            "QComboBox QAbstractItemView { background: #18181b; color: #e4e4e7;"
+            " border: 1px solid #52525b; selection-background-color: #2563eb;"
+            " selection-color: #ffffff; outline: none; padding: 3px; }"
+        )
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor("#71717a" if self.underMouse() else "#3f3f46"), 1.0))
+        p.setBrush(QColor("#27272a"))
+        p.drawRoundedRect(
+            QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), 7, 7
+        )
+        cx = self.width() - 15.0
+        cy = self.height() / 2.0
+        chevron = QPainterPath()
+        chevron.moveTo(cx - 4.0, cy - 2.0)
+        chevron.lineTo(cx, cy + 2.0)
+        chevron.lineTo(cx + 4.0, cy - 2.0)
+        pen = QPen(QColor("#a1a1aa"), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(chevron)
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.setPen(QColor("#e4e4e7"))
+        text_rect = QRectF(9, 0, self.width() - 34, self.height())
+        text = p.fontMetrics().elidedText(
+            self.currentText(), Qt.TextElideMode.ElideRight, int(text_rect.width())
+        )
+        p.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            text,
+        )
+
+
+class SettingsPopup(QFrame):
+    """Panel desplegable de ajustes: tiempo de espera y micrófono."""
+
+    pause_selected = Signal(float)
+    device_selected = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingsPopup")
+        self.setWindowFlags(
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self.setFixedWidth(304)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(5)
+
+        title = QLabel("Ajustes")
+        title.setStyleSheet(
+            "color: #f4f4f5; font-size: 13px; font-weight: 700;"
+            " background: transparent;"
+        )
+        layout.addWidget(title)
+
+        section = QLabel("Tiempo de espera")
+        section.setStyleSheet(
+            "color: #f4f4f5; font-size: 11px; font-weight: 600;"
+            " background: transparent; padding-top: 3px;"
+        )
+        layout.addWidget(section)
+
+        hint = QLabel("Cuánto silencio hace falta para cerrar la frase.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            "color: #a1a1aa; font-size: 10px; background: transparent;"
+        )
+        layout.addWidget(hint)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 4, 0, 2)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons: dict[float, QPushButton] = {}
+        button_style = (
+            "QPushButton { background: #27272a; color: #e4e4e7;"
+            " border: 1px solid #3f3f46; border-radius: 7px;"
+            " padding: 6px 4px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #3f3f46; border-color: #71717a; }"
+            "QPushButton:checked { background: #2563eb; color: #ffffff;"
+            " border: 1px solid #60a5fa; }"
+        )
+        for index, (seconds, label, _description) in enumerate(PAUSE_OPTIONS):
+            button = QPushButton(f"{seconds:g} s · {label}")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setStyleSheet(button_style)
+            button.clicked.connect(
+                lambda checked=False, value=float(seconds): self._choose(value)
+            )
+            self._group.addButton(button)
+            self._buttons[float(seconds)] = button
+            grid.addWidget(button, index // 2, index % 2)
+        layout.addLayout(grid)
+
+        self.description = QLabel("")
+        self.description.setWordWrap(True)
+        self.description.setStyleSheet(
+            "color: #d4d4d8; font-size: 10px; background: transparent;"
+        )
+        layout.addWidget(self.description)
+
+        layout.addSpacing(4)
+        mic_title = QLabel("Micrófono")
+        mic_title.setStyleSheet(
+            "color: #f4f4f5; font-size: 11px; font-weight: 600;"
+            " background: transparent; padding-top: 3px;"
+        )
+        layout.addWidget(mic_title)
+
+        self.device_combo = MicComboBox()
+        self.device_combo.currentIndexChanged.connect(self._on_device_changed)
+        layout.addWidget(self.device_combo)
+        self._devices_by_index: dict[int, dict] = {}
+        self._updating_devices = False
+
+        self.level_bar = LevelBar()
+        layout.addWidget(self.level_bar)
+
+        self.meter_label = QLabel("Sonido que entra por el micrófono.")
+        self.meter_label.setWordWrap(True)
+        self.meter_label.setStyleSheet(
+            "color: #71717a; font-size: 9px; background: transparent;"
+        )
+        layout.addWidget(self.meter_label)
+
+        footer = QLabel("Se aplica al momento y se recuerda.")
+        footer.setStyleSheet(
+            "color: #71717a; font-size: 9px; background: transparent;"
+        )
+        layout.addWidget(footer)
+
+        self.set_pause(DEFAULT_PAUSE)
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor("#52525b"), 1.0))
+        p.setBrush(QColor("#18181b"))
+        p.drawRoundedRect(
+            QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), 12, 12
+        )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.level_bar.reset()
+
+    def hideEvent(self, event) -> None:
+        self.level_bar.reset()
+        super().hideEvent(event)
+
+    def _choose(self, seconds: float) -> None:
+        self.set_pause(seconds)
+        self.pause_selected.emit(float(seconds))
+
+    def refresh_devices(self, devices: list[dict], current) -> None:
+        self._updating_devices = True
+        self.device_combo.clear()
+        self.device_combo.addItem("Micrófono predeterminado del sistema", None)
+        self._devices_by_index = {}
+        selected = 0
+        for device in devices:
+            index = int(device["index"])
+            self._devices_by_index[index] = device
+            self.device_combo.addItem(str(device["name"]), index)
+            if current is not None and index == current:
+                selected = self.device_combo.count() - 1
+        if current is not None and current not in self._devices_by_index:
+            self.device_combo.addItem("Micrófono guardado (no disponible)", current)
+            selected = self.device_combo.count() - 1
+        self.device_combo.setCurrentIndex(selected)
+        self._update_combo_tooltip()
+        self._updating_devices = False
+
+    def select_device(self, current) -> None:
+        self._updating_devices = True
+        selected = 0
+        for pos in range(self.device_combo.count()):
+            data = self.device_combo.itemData(pos)
+            if current is None:
+                if data is None:
+                    selected = pos
+                    break
+            elif data is not None and int(data) == int(current):
+                selected = pos
+                break
+        self.device_combo.setCurrentIndex(selected)
+        self._update_combo_tooltip()
+        self._updating_devices = False
+
+    def _update_combo_tooltip(self) -> None:
+        self.device_combo.setToolTip(self.device_combo.currentText())
+
+    def _on_device_changed(self, pos: int) -> None:
+        if self._updating_devices:
+            return
+        self._update_combo_tooltip()
+        data = self.device_combo.itemData(pos)
+        if data is None:
+            self.device_selected.emit(None)
+            return
+        info = self._devices_by_index.get(int(data))
+        self.device_selected.emit(dict(info) if info is not None else None)
+
+    def set_level(self, level: float) -> None:
+        self.level_bar.set_level(level)
+
+    def reset_meter(self) -> None:
+        self.level_bar.reset()
+
+    def set_meter_message(self, text: str | None, error: bool = False) -> None:
+        if text:
+            self.meter_label.setText(text)
+            self.meter_label.setStyleSheet(
+                f"color: {'#fca5a5' if error else '#a1a1aa'};"
+                " font-size: 9px; background: transparent;"
+            )
+        else:
+            self.meter_label.setText("Sonido que entra por el micrófono.")
+            self.meter_label.setStyleSheet(
+                "color: #71717a; font-size: 9px; background: transparent;"
+            )
+        self.adjustSize()
+
+    def set_pause(self, seconds: float) -> None:
+        seconds = float(seconds)
+        match = next(
+            (value for value in self._buttons if abs(value - seconds) < 1e-6),
+            None,
+        )
+        if match is None:
+            self._group.setExclusive(False)
+            for button in self._buttons.values():
+                button.setChecked(False)
+            self._group.setExclusive(True)
+            self.description.setText(
+                f"Ajuste actual: {seconds:g} s de silencio antes de cerrar la frase."
+            )
+        else:
+            self._buttons[match].setChecked(True)
+            self.description.setText(
+                next(text for value, _label, text in PAUSE_OPTIONS if value == match)
+            )
+        self.adjustSize()
+
+
 class FloatingDictationWidget(QWidget):
     """Widget flotante siempre encima, arrastrable, con play/pausa y colores."""
 
@@ -469,12 +1155,17 @@ class FloatingDictationWidget(QWidget):
         self.controller = DictationController(args)
         self._state = "loading"
         self._accent = QColor(COLOR_LOADING)
+        self._processing = False
+        self._dots_step = 0
         self._drag_offset: QPoint | None = None
         self._settings = QSettings("ElEscribano", "ElEscribano")
         self._update_info: dict | None = None
         self._update_busy = False
         self._update_cancel = threading.Event()
         self._progress_dialog: QProgressDialog | None = None
+        self._pause_seconds = float(args.pause)
+        self._input_device = args.device if isinstance(args.device, int) else None
+        self._settings_popup: SettingsPopup | None = None
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
@@ -486,7 +1177,15 @@ class FloatingDictationWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(344, 104)
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._dots_timer = QTimer(self)
+        self._dots_timer.setInterval(350)
+        self._dots_timer.timeout.connect(self._advance_processing_dots)
         self._build_ui()
+        self._settings_popup = SettingsPopup(self)
+        self._settings_popup.pause_selected.connect(self.set_pause_seconds)
+        self._settings_popup.device_selected.connect(self.set_input_device)
+        self._load_pause_setting()
+        self._load_device_setting()
         self._restore_position()
 
         self.controller.state_changed.connect(
@@ -497,6 +1196,15 @@ class FloatingDictationWidget(QWidget):
         )
         self.controller.hotkey.connect(
             self._on_hotkey, Qt.ConnectionType.QueuedConnection
+        )
+        self.controller.level_changed.connect(
+            self._on_level, Qt.ConnectionType.QueuedConnection
+        )
+        self.controller.device_failed.connect(
+            self._on_device_failed, Qt.ConnectionType.QueuedConnection
+        )
+        self.controller.processing_changed.connect(
+            self._on_processing_changed, Qt.ConnectionType.QueuedConnection
         )
         self.update_available.connect(
             self._on_update_available, Qt.ConnectionType.QueuedConnection
@@ -561,6 +1269,10 @@ class FloatingDictationWidget(QWidget):
         self.update_button.clicked.connect(self.start_update)
         self.update_button.hide()
         top.addWidget(self.update_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.settings_button = GearButton()
+        self.settings_button.clicked.connect(self.toggle_settings)
+        top.addWidget(self.settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.min_button = QPushButton("−")
         self.min_button.setFixedSize(24, 24)
@@ -632,6 +1344,178 @@ class FloatingDictationWidget(QWidget):
 
     def _save_position(self) -> None:
         self._settings.setValue("pos", self.pos())
+
+    # -- ajustes ------------------------------------------------------------ #
+    def _load_pause_setting(self) -> None:
+        raw = self._settings.value("pause_seconds")
+        seconds = None
+        if raw is not None:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                seconds = value
+        if seconds is None:
+            seconds = float(self.args.pause)
+        self.set_pause_seconds(seconds, persist=False)
+
+    def set_pause_seconds(self, seconds: float, persist: bool = True) -> None:
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if seconds <= 0:
+            return
+        self._pause_seconds = seconds
+        self.controller.set_pause(seconds)
+        if persist:
+            self._settings.setValue("pause_seconds", seconds)
+            self._settings.sync()
+        if self._settings_popup is not None:
+            self._settings_popup.set_pause(seconds)
+        self.settings_button.setToolTip(
+            f"Ajustes · tiempo de espera: {seconds:g} s"
+        )
+
+    @staticmethod
+    def _resolve_device(value: object) -> int | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        low = text.casefold()
+        for item in list_input_devices():
+            if item["name"].casefold() == low:
+                return int(item["index"])
+        return None
+
+    def _load_device_setting(self) -> None:
+        name = self._settings.value("input_device_name")
+        host = self._settings.value("input_device_host")
+        if name:
+            devices = list_input_devices()
+            match = next(
+                (
+                    item
+                    for item in devices
+                    if item["name"] == str(name)
+                    and (not host or item["hostapi"] == str(host))
+                ),
+                None,
+            )
+            if match is None:
+                # Si cambió la API de Windows (p. ej. MME -> WASAPI), el mismo
+                # micrófono sigue sirviendo por nombre.
+                match = next(
+                    (item for item in devices if item["name"] == str(name)),
+                    None,
+                )
+            device = int(match["index"]) if match is not None else None
+            self._input_device = device
+            self.args.device = device
+        else:
+            self._input_device = self._resolve_device(self.args.device)
+            if self._input_device is not None:
+                self.args.device = self._input_device
+
+    def _persist_input_device(self, name: str = "", host: str = "") -> None:
+        if name:
+            self._settings.setValue("input_device_name", name)
+            self._settings.setValue("input_device_host", host)
+        else:
+            self._settings.remove("input_device_name")
+            self._settings.remove("input_device_host")
+        self._settings.sync()
+
+    def set_input_device(self, selection: object) -> None:
+        if selection is None:
+            device = None
+            name = ""
+            host = ""
+        elif isinstance(selection, dict):
+            try:
+                device = int(selection["index"])
+            except (KeyError, TypeError, ValueError):
+                return
+            name = str(selection.get("name", ""))
+            host = str(selection.get("hostapi", ""))
+        else:
+            return
+        if device == self._input_device:
+            return
+        self._input_device = device
+        self._persist_input_device(name, host)
+        if self._settings_popup is not None:
+            self._settings_popup.set_meter_message(None)
+        self.controller.request_device(device)
+
+    def _on_device_failed(self, message: str) -> None:
+        current = self.controller.get_device()
+        self._input_device = current if isinstance(current, int) else None
+        devices = list_input_devices()
+        info = next(
+            (
+                item
+                for item in devices
+                if current is not None and item["index"] == current
+            ),
+            None,
+        )
+        self._persist_input_device(
+            info["name"] if info is not None else "",
+            info["hostapi"] if info is not None else "",
+        )
+        if self._settings_popup is not None:
+            self._settings_popup.refresh_devices(devices, self._input_device)
+            self._settings_popup.set_meter_message(message, error=True)
+
+    def _on_level(self, level: float) -> None:
+        popup = self._settings_popup
+        if popup is not None and popup.isVisible():
+            popup.set_level(level)
+
+    def toggle_settings(self) -> None:
+        popup = self._settings_popup
+        if popup is None:
+            return
+        if popup.isVisible():
+            popup.close()
+            return
+        popup.set_pause(self._pause_seconds)
+        popup.refresh_devices(list_input_devices(), self._input_device)
+        popup.set_meter_message(None)
+        popup.reset_meter()
+        popup.adjustSize()
+        # Debajo del widget y alineado con su borde derecho, para no tapar el
+        # estado ni el botón de pausa.
+        right = self.mapToGlobal(QPoint(self.width(), 0)).x()
+        bottom = self.mapToGlobal(QPoint(0, self.height())).y()
+        margin = 8
+        x = right - popup.width() - 4
+        y = bottom + 6
+        anchor = QPoint(right - 1, bottom)
+        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(
+                area.left() + margin,
+                min(x, area.right() - popup.width() - margin),
+            )
+            y = max(
+                area.top() + margin,
+                min(y, area.bottom() - popup.height() - margin),
+            )
+        popup.move(x, y)
+        popup.show()
+        popup.raise_()
 
     def show_info(self) -> None:
         QMessageBox.information(
@@ -819,6 +1703,8 @@ class FloatingDictationWidget(QWidget):
     # -- estado visual ------------------------------------------------------ #
     def set_state(self, state: str) -> None:
         self._state = state
+        if state != "listening":
+            self._dots_timer.stop()
         base_style = (
             "background: transparent; font-family: 'Segoe UI'; font-size: 13px;"
             " font-weight: 600;"
@@ -831,7 +1717,13 @@ class FloatingDictationWidget(QWidget):
             self.play_button.setToolTip("Cargando el modelo...")
         elif state == "listening":
             self._accent = QColor(COLOR_LISTENING)
-            self.status_label.setText("Grabando")
+            if self._processing:
+                self._dots_step = self._dots_step or 1
+                self.status_label.setText("Grabando" + "." * self._dots_step)
+                if not self._dots_timer.isActive():
+                    self._dots_timer.start()
+            else:
+                self.status_label.setText("Grabando")
             self.status_label.setStyleSheet(f"color: #86efac; {base_style}")
             self.play_button.set_appearance(self._accent, "pause", True)
             self.play_button.setToolTip("Pausar (F8)")
@@ -854,6 +1746,25 @@ class FloatingDictationWidget(QWidget):
         if self._state == "error":
             return
         self.set_state(state)
+
+    def _advance_processing_dots(self) -> None:
+        if not self._processing or self._state != "listening":
+            return
+        self._dots_step = self._dots_step % 3 + 1
+        self.status_label.setText("Grabando" + "." * self._dots_step)
+
+    def _on_processing_changed(self, active: bool) -> None:
+        self._processing = bool(active)
+        self._dots_timer.stop()
+        self._dots_step = 0
+        if self._state != "listening":
+            return
+        if self._processing:
+            self._dots_step = 1
+            self.status_label.setText("Grabando.")
+            self._dots_timer.start()
+        else:
+            self.status_label.setText("Grabando")
 
     def _on_error(self, message: str) -> None:
         self.set_state("error")
@@ -938,6 +1849,8 @@ class FloatingDictationWidget(QWidget):
 
     def closeEvent(self, event) -> None:
         self._update_cancel.set()
+        if self._settings_popup is not None:
+            self._settings_popup.close()
         self._save_position()
         self.controller.shutdown()
         super().closeEvent(event)

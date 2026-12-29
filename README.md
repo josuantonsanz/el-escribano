@@ -34,7 +34,19 @@ Aparece un widget compacto **siempre encima de las demás ventanas**:
 - botones para **minimizar** y **cerrar** en la esquina superior derecha;
 - botón grande de **pausa / reanudar** (icono de pausa mientras graba, icono de
   play cuando está en pausa);
-- **verde** mientras graba, **rojo** en pausa, **ámbar** mientras carga el modelo;
+- **verde** mientras graba, **rojo** en pausa y **ámbar** mientras carga el
+  modelo; mientras procesa una frase, junto a «Grabando» van cambiando unos
+  puntos (`. .. ...`) para que veas que se te ha escuchado y que la está
+  pasando a texto;
+- botón de **ajustes** (engranaje ⚙ en la barra superior): despliega un panel
+  debajo del widget con:
+  - **Tiempo de espera** para cerrar la frase por silencio: `4 s · Rápido`,
+    `8 s · Ágil`, `12 s · Normal` (por defecto) o `20 s · Lento`. Se aplica al
+    instante sin reiniciar el dictado y se recuerda entre sesiones;
+  - **Micrófono** para elegir entre los dispositivos de entrada del equipo (o
+    el predeterminado del sistema); también se recuerda;
+  - una **barra de nivel** que se mueve con el sonido que entra por el micro,
+    para comprobar de un vistazo que se está oyendo;
 - icono **(i)** junto al título: al pulsarlo explica que todo el procesamiento
   se hace en este ordenador con Cohere Transcribe 2 Nano y que no se envía nada
   a ningún sitio;
@@ -65,9 +77,10 @@ ninguna palabra en el corte.
 
 Para dictado con pausas a mitad de frase (pueden durar 10 s o más):
 
-- Una pausa solo cierra la frase si dura al menos `--pause` segundos (12 s por
-  defecto), así que una pausa de 10 s no parte la frase. Para cerrar antes, pulsa
-  **F7** o baja `--pause`.
+- Una pausa solo cierra la frase si dura al menos el tiempo de espera (12 s por
+  defecto; se cambia en el engranaje de ajustes o con `--pause`), así que una
+  pausa de 10 s no parte la frase. Para cerrar antes, pulsa **F7** o baja el
+  tiempo de espera.
 - A los 0,8 s de silencio ya se escribe la última palabra, sin puntuación todavía;
   si vuelves a hablar se añade la coma (y la palabra siguiente en minúscula), y
   si la frase se cierra se añade el punto final. Así no hay que esperar la pausa
@@ -92,11 +105,11 @@ reescritura de la cola inestable:
 
 | Opción | Para qué |
 |--------|----------|
-| `--pause 15` | espera más segundos de silencio antes de cerrar la frase (12 por defecto) |
+| `--pause 15` | espera más segundos de silencio antes de cerrar la frase (12 por defecto; sin preferencia guardada en ajustes) |
 | `--window 30` | permite segmentos más largos antes de forzar un corte (25 por defecto; máx. ~35) |
 | `--mode clean` | quita muletillas y repeticiones (por defecto `verbatim`, fiel); no cambia las pausas ni los cortes |
 | `--language auto` | detecta el idioma en vez de forzar español |
-| `--list-devices` / `--device N` | elegir micrófono |
+| `--list-devices` / `--device N` | elegir micrófono (en el widget también se elige desde el panel de ajustes) |
 | `--key-delay 0.008` | teclear más despacio si tu aplicación pierde pulsaciones |
 | `--log dictado.log` | registra cada corrección para depurar |
 | `--verbose` | muestra el tiempo de cada pasada |
@@ -163,7 +176,7 @@ SmartScreen del instalador sigue saliendo mientras no esté firmado.
 
 ## Publicar una versión nueva
 
-1. Sube la versión en `pyproject.toml` (por ejemplo `0.2.1`).
+1. Sube la versión en `pyproject.toml` (por ejemplo `0.3.0`).
 2. Genera el instalador: `hacer_dist.bat`.
 3. Haz commit de los cambios en `main`.
 4. Ejecuta `publicar_release.bat` (con `gh` autenticado): hace `git push`,

@@ -690,16 +690,28 @@ class Transcriber:
 # Bucle de dictado
 # --------------------------------------------------------------------------- #
 def dictation_loop(buffer: AudioBuffer, transcriber, typer, stop: threading.Event, *,
-                   window: float = 25.0, pause: float = 12.0, flush_delay: float = 0.8,
+                   window: float = 25.0, pause=12.0, flush_delay: float = 0.8,
                    min_step: float = 0.4, min_audio: float = 0.8,
                    paused=lambda: False, force_close: threading.Event | None = None,
-                   verbose: bool = False, idle_exit: float = 0.0) -> None:
+                   verbose: bool = False, idle_exit: float = 0.0,
+                   on_processing=None) -> None:
     """Transcribe el audio que entra en `buffer` y lo escribe con `typer`.
 
     Se trabaja por segmentos: la ventana crece mientras hablas y se cierra en
     una pausa (o al llenarse). Al cerrarla se hace una pasada final que vuelca
     todo el audio pendiente, asi que no se pierde ninguna palabra.
+
+    `pause` puede ser un número de segundos o una función que lo devuelva; la
+    función se consulta en cada vuelta para poder cambiar el tiempo de espera
+    desde los ajustes del widget sin reiniciar el dictado.
+
+    `on_processing`, si se pasa, se llama con True mientras se está cerrando y
+    procesando una frase (transcripción final + escritura) y con False al
+    terminar; sirve para mostrar el indicador de "procesando" en el widget.
     """
+    def pause_seconds() -> float:
+        return float(pause() if callable(pause) else pause)
+
     seg_start = buffer.total
     last_total = -1
     last_pass = 0.0
@@ -735,10 +747,22 @@ def dictation_loop(buffer: AudioBuffer, transcriber, typer, stop: threading.Even
         audio = buffer.read(seg_start, cut)
         if audio.size:
             audio = compress_silence(audio)
-        hypothesis = transcriber(audio) if audio.size else ""
-        if hypothesis:
-            typer.finish(hypothesis, drop_last=drop_last)
-        typer.reset(carry=overlap > 0)
+        if on_processing is not None:
+            try:
+                on_processing(True)
+            except Exception:
+                pass
+        try:
+            hypothesis = transcriber(audio) if audio.size else ""
+            if hypothesis:
+                typer.finish(hypothesis, drop_last=drop_last)
+            typer.reset(carry=overlap > 0)
+        finally:
+            if on_processing is not None:
+                try:
+                    on_processing(False)
+                except Exception:
+                    pass
         last_hyp = ""
         last_total = cut
         end_line()
@@ -760,9 +784,10 @@ def dictation_loop(buffer: AudioBuffer, transcriber, typer, stop: threading.Even
 
         now = buffer.total
         win = (now - seg_start) / SR
+        current_pause = pause_seconds()
         # hay que mirar hacia atrás más que la pausa configurada: si no, un
         # silencio de 10 s se quedaría en 4 s y nunca alcanzaría `pause`
-        lookback = max(4.0, pause + 1.0, flush_delay + 1.0)
+        lookback = max(4.0, current_pause + 1.0, flush_delay + 1.0)
         oldest = max(seg_start, now - int(lookback * SR))
         cut, trailing = analyse_silence(buffer.read(oldest, now),
                                         search_tail=min(4.0, (now - oldest) / SR))
@@ -787,7 +812,7 @@ def dictation_loop(buffer: AudioBuffer, transcriber, typer, stop: threading.Even
         # Las pausas cortas a mitad de frase se dejan dentro del segmento. Se
         # comprueba SIEMPRE, aunque no entre audio nuevo: al dejar de hablar el
         # buffer se queda quieto y hay que esperar la pausa igualmente.
-        if trailing >= pause and win >= 1.0:
+        if trailing >= current_pause and win >= 1.0:
             if win - trailing >= 0.15:
                 close(speech_end)
             # el silencio posterior ya no pertenece al siguiente segmento
